@@ -12,6 +12,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -710,22 +711,19 @@ fn is_pure_custom_emoji_row(
     })
 }
 
-/// Renders an inline text segment, splitting bare `http(s)://` URLs out into
-/// interactive spans: left-click opens the link in the system browser,
-/// right-click copies it. Non-URL parts flow through the usual inline-markdown
-/// styling, so formatting composes with linkification.
-fn render_segment_with_links(
-    seg: &str,
-    theme: &Theme,
-    italic: bool,
-    out: &mut Vec<AnyElement>,
-) {
+/// Byte ranges of bare `http(s)://` URLs in an inline segment. The scan only
+/// slices at UTF-8 boundaries: message text can contain characters such as `₿`
+/// before an address, and byte-wise scanning must not split them.
+fn link_ranges(seg: &str) -> Vec<Range<usize>> {
     let bytes = seg.as_bytes();
     let mut pos = 0usize;
-    let mut text_start = 0usize;
-    let mut found_any = false;
+    let mut ranges = Vec::new();
     while pos + 8 < bytes.len() {
-        let is_url_start = (seg[pos..].starts_with("https://") || seg[pos..].starts_with("http://"))
+        let Some(rest) = seg.get(pos..) else {
+            pos += 1;
+            continue;
+        };
+        let is_url_start = (rest.starts_with("https://") || rest.starts_with("http://"))
             && (pos == 0 || !matches!(bytes[pos - 1], b'/' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'(' | b']' | b'='));
         if is_url_start {
             let mut end = pos;
@@ -739,48 +737,61 @@ fn render_segment_with_links(
                 url_end -= 1;
             }
             if url_end > pos + 8 {
-                found_any = true;
-                if pos > text_start {
-                    let head = &seg[text_start..pos];
-                    if !head.is_empty() {
-                        out.push(styled_inline_markdown(head, theme, italic).into_any_element());
-                    }
-                }
-                let url = seg[pos..url_end].to_owned();
-                let url_open = url.clone();
-                let url_copy = url.clone();
-                out.push(
-                    div()
-                        .id(SharedString::from(format!("link-{pos}-{url_end}")))
-                        .text_color(theme.primary)
-                        .cursor_pointer()
-                        .child(url.clone())
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            crate::ui::browser::open(&url_open);
-                        })
-                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            copy_with_toast("link", url_copy.clone(), cx);
-                        })
-                        .into_any_element(),
-                );
-                if url_end < end {
-                    // Trailing punctuation stays as plain text.
-                    out.push(styled_inline_markdown(&seg[url_end..end], theme, italic).into_any_element());
-                }
+                ranges.push(pos..url_end);
                 pos = end;
-                text_start = end;
                 continue;
             }
         }
         pos += 1;
     }
-    if !found_any {
+    ranges
+}
+
+/// Renders an inline text segment, splitting bare `http(s)://` URLs out into
+/// interactive spans: left-click opens the link in the system browser,
+/// right-click copies it. Non-URL parts flow through the usual inline-markdown
+/// styling, so formatting composes with linkification.
+fn render_segment_with_links(
+    seg: &str,
+    theme: &Theme,
+    italic: bool,
+    out: &mut Vec<AnyElement>,
+) {
+    let ranges = link_ranges(seg);
+    if ranges.is_empty() {
         out.push(styled_inline_markdown(seg, theme, italic).into_any_element());
         return;
+    }
+    let mut text_start = 0usize;
+    for range in ranges {
+        if range.start > text_start {
+            let head = &seg[text_start..range.start];
+            if !head.is_empty() {
+                out.push(styled_inline_markdown(head, theme, italic).into_any_element());
+            }
+        }
+        let url = seg[range.clone()].to_owned();
+        let url_open = url.clone();
+        let url_copy = url.clone();
+        out.push(
+            div()
+                .id(SharedString::from(format!("link-{}-{}", range.start, range.end)))
+                .text_color(theme.primary)
+                .cursor_pointer()
+                .child(url.clone())
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    crate::ui::browser::open(&url_open);
+                })
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    copy_with_toast("link", url_copy.clone(), cx);
+                })
+                .into_any_element(),
+        );
+        text_start = range.end;
     }
     if text_start < seg.len() {
         let tail = &seg[text_start..];
@@ -1742,4 +1753,28 @@ pub fn extract_staircase_link(body: &str) -> Option<(String, String, &'static st
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_ranges;
+
+    fn urls(text: &str) -> Vec<String> {
+        link_ranges(text)
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn link_scanning_respects_utf8_boundaries() {
+        let text = "₿ chat https://example.com/₿?x=1.";
+        assert_eq!(urls(text), ["https://example.com/₿?x=1"]);
+    }
+
+    #[test]
+    fn markdown_link_destinations_are_not_bare_urls() {
+        assert!(urls("[site](https://example.com)").is_empty());
+        assert_eq!(urls("see https://example.com."), ["https://example.com"]);
+    }
 }
